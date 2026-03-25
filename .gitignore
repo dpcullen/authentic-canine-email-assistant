@@ -1,6 +1,5 @@
 .env
 __pycache__/
 *.pyc
-token_cache.json
 email_log.txt
 .venv/

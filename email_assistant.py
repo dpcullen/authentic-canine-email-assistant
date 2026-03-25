@@ -1,18 +1,18 @@
 """
 Authentic Canine Email Assistant
-Reads unread Outlook emails via Microsoft Graph API,
-classifies them, drafts replies using Claude, and saves drafts to Outlook.
+Reads unread Outlook emails via the desktop Outlook app (win32com),
+classifies them, drafts replies using Google Gemini (free tier),
+and saves drafts back to Outlook.
 """
 
 import os
 import sys
 import json
+import re
 import logging
 from datetime import datetime
 
-import msal
 import requests
-import anthropic
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,14 +21,12 @@ load_dotenv()
 # Configuration
 # ---------------------------------------------------------------------------
 
-MS_CLIENT_ID = os.getenv("MS_CLIENT_ID")
-MS_CLIENT_SECRET = os.getenv("MS_CLIENT_SECRET")
-MS_TENANT_ID = os.getenv("MS_TENANT_ID")
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
-
-GRAPH_BASE = "https://graph.microsoft.com/v1.0"
-SCOPES = ["https://graph.microsoft.com/.default"]
-TOKEN_CACHE_FILE = "token_cache.json"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = "gemini-2.0-flash"
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}"
+    f":generateContent"
+)
 LOG_FILE = "email_log.txt"
 
 # ---------------------------------------------------------------------------
@@ -97,112 +95,68 @@ def log_to_file(entry: str):
 
 
 # ---------------------------------------------------------------------------
-# Microsoft Graph auth (client-credentials flow)
+# Outlook via win32com (local desktop app)
 # ---------------------------------------------------------------------------
 
 
-def _load_token_cache() -> msal.SerializableTokenCache:
-    cache = msal.SerializableTokenCache()
-    if os.path.exists(TOKEN_CACHE_FILE):
-        with open(TOKEN_CACHE_FILE, "r") as f:
-            cache.deserialize(f.read())
-    return cache
+def get_outlook():
+    """Connect to the local Outlook desktop application."""
+    import win32com.client
+
+    try:
+        outlook = win32com.client.Dispatch("Outlook.Application")
+        # Test the connection by accessing the namespace
+        outlook.GetNamespace("MAPI")
+        return outlook
+    except Exception as e:
+        raise RuntimeError(
+            f"Could not connect to Outlook desktop app: {e}\n"
+            "Make sure Outlook is installed and has been opened at least once."
+        )
 
 
-def _save_token_cache(cache: msal.SerializableTokenCache):
-    if cache.has_state_changed:
-        with open(TOKEN_CACHE_FILE, "w") as f:
-            f.write(cache.serialize())
+def fetch_unread_emails(outlook, max_results: int = 25) -> list:
+    """Fetch unread emails from the Outlook Inbox."""
+    namespace = outlook.GetNamespace("MAPI")
+    inbox = namespace.GetDefaultFolder(6)  # 6 = olFolderInbox
+    messages = inbox.Items
+    messages.Sort("[ReceivedTime]", True)  # newest first
+
+    unread = []
+    for msg in messages:
+        if len(unread) >= max_results:
+            break
+        try:
+            if msg.UnRead:
+                unread.append(msg)
+        except AttributeError:
+            continue
+    return unread
 
 
-def get_graph_token() -> str:
-    """Acquire an access token for Microsoft Graph using client credentials."""
-    cache = _load_token_cache()
-    app = msal.ConfidentialClientApplication(
-        MS_CLIENT_ID,
-        authority=f"https://login.microsoftonline.com/{MS_TENANT_ID}",
-        client_credential=MS_CLIENT_SECRET,
-        token_cache=cache,
-    )
-
-    result = app.acquire_token_silent(SCOPES, account=None)
-    if not result:
-        result = app.acquire_token_for_client(scopes=SCOPES)
-
-    _save_token_cache(cache)
-
-    if "access_token" in result:
-        return result["access_token"]
-
-    error = result.get("error_description", result.get("error", "Unknown error"))
-    raise RuntimeError(f"Could not get Graph token: {error}")
-
-
-# ---------------------------------------------------------------------------
-# Microsoft Graph helpers
-# ---------------------------------------------------------------------------
-
-# For client-credentials flow you must specify the user mailbox explicitly.
-# Set this to the email address whose inbox you want to read, e.g.
-# hello@authenticcanine.ca
-MAILBOX_USER = os.getenv("MAILBOX_USER", "hello@authenticcanine.ca")
-
-
-def _headers(token: str) -> dict:
-    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
-
-def fetch_unread_emails(token: str, max_results: int = 25) -> list[dict]:
-    """Fetch unread emails from the inbox."""
-    url = (
-        f"{GRAPH_BASE}/users/{MAILBOX_USER}/mailFolders/inbox/messages"
-        f"?$filter=isRead eq false&$top={max_results}"
-        f"&$select=id,subject,from,body,receivedDateTime"
-        f"&$orderby=receivedDateTime desc"
-    )
-    resp = requests.get(url, headers=_headers(token), timeout=30)
-    resp.raise_for_status()
-    return resp.json().get("value", [])
-
-
-def create_draft_reply(token: str, message_id: str, reply_body: str) -> dict:
-    """Create a draft reply to a specific message (does NOT send)."""
-    # Step 1: create a reply draft
-    url = f"{GRAPH_BASE}/users/{MAILBOX_USER}/messages/{message_id}/createReply"
-    resp = requests.post(url, headers=_headers(token), timeout=30)
-    resp.raise_for_status()
-    draft = resp.json()
-
-    # Step 2: update the draft body with our AI-generated content
-    draft_id = draft["id"]
-    update_url = f"{GRAPH_BASE}/users/{MAILBOX_USER}/messages/{draft_id}"
-    payload = {
-        "body": {
-            "contentType": "HTML",
-            "content": reply_body.replace("\n", "<br>"),
-        }
-    }
-    resp = requests.patch(update_url, headers=_headers(token), json=payload, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+def create_draft_reply(mail_item, reply_body: str):
+    """Create a draft reply to a mail item. Saves to Drafts, does NOT send."""
+    reply = mail_item.Reply()
+    reply.Body = reply_body
+    reply.Save()  # Saves to Drafts folder
 
 
 # ---------------------------------------------------------------------------
-# AI classification and reply generation (Anthropic Claude)
+# AI classification and reply generation (Google Gemini)
 # ---------------------------------------------------------------------------
 
 
 def classify_and_draft(subject: str, body_text: str, sender: str) -> tuple[str, str]:
-    """Classify the email and generate a draft reply using Claude."""
-    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    """Classify the email and generate a draft reply using Gemini."""
+    prompt = f"""{BUSINESS_CONTEXT}
 
-    prompt = f"""Classify this email into exactly ONE of these categories:
+Classify this email into exactly ONE of these categories:
 - scheduling_booking
 - pricing_inquiry
 - service_question
 - general_inquiry
 
-Then draft a reply following the business rules.
+Then draft a reply following the business rules above.
 
 EMAIL FROM: {sender}
 SUBJECT: {subject}
@@ -215,19 +169,25 @@ Respond in this exact JSON format (no markdown fences):
   "draft_reply": "<your draft reply text>"
 }}"""
 
-    message = client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=1024,
-        system=BUSINESS_CONTEXT,
-        messages=[{"role": "user", "content": prompt}],
-    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": 1024},
+    }
 
-    raw = message.content[0].text.strip()
+    resp = requests.post(
+        GEMINI_URL,
+        params={"key": GEMINI_API_KEY},
+        json=payload,
+        timeout=30,
+    )
+    resp.raise_for_status()
+
+    result = resp.json()
+    raw = result["candidates"][0]["content"]["parts"][0]["text"].strip()
 
     # Strip markdown code fences if present
     if raw.startswith("```"):
         lines = raw.split("\n")
-        # Remove first and last lines (the fences)
         lines = [l for l in lines if not l.strip().startswith("```")]
         raw = "\n".join(lines)
 
@@ -245,14 +205,12 @@ Respond in this exact JSON format (no markdown fences):
 
 
 # ---------------------------------------------------------------------------
-# Extract plain text from HTML email body
+# HTML stripping (for dry-run sample display)
 # ---------------------------------------------------------------------------
 
 
 def strip_html(html: str) -> str:
-    """Very basic HTML tag stripper (no extra dependencies)."""
-    import re
-
+    """Very basic HTML tag stripper."""
     text = re.sub(r"<style[^>]*>.*?</style>", "", html, flags=re.DOTALL)
     text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
@@ -279,64 +237,60 @@ def main():
         logger.info("LIVE MODE — drafts will be saved to Outlook Drafts folder.")
 
     # Validate env vars
-    missing = []
-    for var in ["MS_CLIENT_ID", "MS_CLIENT_SECRET", "MS_TENANT_ID", "ANTHROPIC_API_KEY"]:
-        if not os.getenv(var):
-            missing.append(var)
-    if missing:
-        logger.error(f"Missing environment variables: {', '.join(missing)}")
-        logger.error("Copy .env.template to .env and fill in your keys.")
+    if not GEMINI_API_KEY:
+        logger.error("Missing GEMINI_API_KEY in .env file.")
+        logger.error("Copy .env.template to .env and add your Gemini API key.")
         sys.exit(1)
 
-    # Authenticate with Graph (skip in dry-run if creds are placeholders)
-    token = None
+    # Get emails
+    outlook = None
     emails = []
 
     if not dry_run:
         try:
-            logger.info("Authenticating with Microsoft Graph...")
-            token = get_graph_token()
-            logger.info("Authenticated successfully.")
-        except Exception as e:
-            logger.error(f"Graph authentication failed: {e}")
+            logger.info("Connecting to Outlook desktop app...")
+            outlook = get_outlook()
+            logger.info("Connected to Outlook.")
+        except RuntimeError as e:
+            logger.error(str(e))
             sys.exit(1)
 
         try:
             logger.info("Fetching unread emails...")
-            emails = fetch_unread_emails(token)
+            emails = fetch_unread_emails(outlook)
             logger.info(f"Found {len(emails)} unread email(s).")
-        except requests.HTTPError as e:
+        except Exception as e:
             logger.error(f"Failed to fetch emails: {e}")
             sys.exit(1)
     else:
-        # In dry-run mode, use a sample email for demonstration
+        # Sample emails for dry-run demonstration
         emails = [
             {
-                "id": "dry-run-sample-1",
                 "subject": "How much do private training sessions cost?",
-                "from": {"emailAddress": {"address": "jane@example.com", "name": "Jane Doe"}},
-                "body": {
-                    "contentType": "Text",
-                    "content": (
-                        "Hi there! I have a 6-month-old golden retriever and I'm "
-                        "interested in private training sessions. Could you let me "
-                        "know what the pricing looks like? Thanks!"
-                    ),
-                },
-                "receivedDateTime": datetime.now().isoformat(),
+                "sender": "Jane Doe <jane@example.com>",
+                "body": (
+                    "Hi there! I have a 6-month-old golden retriever and I'm "
+                    "interested in private training sessions. Could you let me "
+                    "know what the pricing looks like? Thanks!"
+                ),
             },
             {
-                "id": "dry-run-sample-2",
                 "subject": "Can I book a dog walk for next Tuesday?",
-                "from": {"emailAddress": {"address": "bob@example.com", "name": "Bob Smith"}},
-                "body": {
-                    "contentType": "Text",
-                    "content": (
-                        "Hey! I need someone to walk my dog next Tuesday around "
-                        "noon. Is that possible? He's a friendly 3-year-old lab."
-                    ),
-                },
-                "receivedDateTime": datetime.now().isoformat(),
+                "sender": "Bob Smith <bob@example.com>",
+                "body": (
+                    "Hey! I need someone to walk my dog next Tuesday around "
+                    "noon. Is that possible? He's a friendly 3-year-old lab."
+                ),
+            },
+            {
+                "subject": "What training methods do you use?",
+                "sender": "Alice Lee <alice@example.com>",
+                "body": (
+                    "Hi, I'm looking into trainers for my rescue dog. She's "
+                    "reactive on leash and I want to make sure whoever I work "
+                    "with uses positive methods only. Can you tell me about "
+                    "your approach?"
+                ),
             },
         ]
         logger.info(f"Using {len(emails)} sample email(s) for dry-run.")
@@ -347,26 +301,29 @@ def main():
 
     processed = 0
     for email in emails:
-        subject = email.get("subject", "(no subject)")
-        sender_info = email.get("from", {}).get("emailAddress", {})
-        sender_name = sender_info.get("name", "Unknown")
-        sender_addr = sender_info.get("address", "unknown@unknown.com")
-        received = email.get("receivedDateTime", "")
-
-        body_data = email.get("body", {})
-        body_raw = body_data.get("content", "")
-        if body_data.get("contentType", "").lower() == "html":
-            body_text = strip_html(body_raw)
+        # Extract fields — different structure for live vs dry-run
+        if dry_run:
+            subject = email["subject"]
+            sender = email["sender"]
+            body_text = email["body"]
         else:
-            body_text = body_raw
+            try:
+                subject = email.Subject or "(no subject)"
+                sender_name = email.SenderName or "Unknown"
+                sender_addr = email.SenderEmailAddress or "unknown"
+                sender = f"{sender_name} <{sender_addr}>"
+                body_text = email.Body or ""
+            except AttributeError:
+                logger.warning("  Skipping non-email item.")
+                continue
 
-        logger.info(f"Processing: \"{subject}\" from {sender_name} <{sender_addr}>")
+        logger.info(f'Processing: "{subject}" from {sender}')
 
         try:
-            category, draft_reply = classify_and_draft(subject, body_text, sender_addr)
-        except anthropic.APIError as e:
-            logger.error(f"  Anthropic API error: {e}")
-            log_to_file(f"ERROR | {subject} | Anthropic API error: {e}")
+            category, draft_reply = classify_and_draft(subject, body_text, sender)
+        except requests.HTTPError as e:
+            logger.error(f"  Gemini API error: {e}")
+            log_to_file(f"ERROR | {subject} | Gemini API error: {e}")
             continue
         except Exception as e:
             logger.error(f"  Unexpected error generating reply: {e}")
@@ -377,7 +334,7 @@ def main():
 
         if dry_run:
             print("\n" + "=" * 60)
-            print(f"  TO: {sender_name} <{sender_addr}>")
+            print(f"  TO: {sender}")
             print(f"  RE: {subject}")
             print(f"  CATEGORY: {category}")
             print("-" * 60)
@@ -385,16 +342,16 @@ def main():
             print("=" * 60 + "\n")
         else:
             try:
-                create_draft_reply(token, email["id"], draft_reply)
-                logger.info("  Draft saved to Outlook.")
-            except requests.HTTPError as e:
+                create_draft_reply(email, draft_reply)
+                logger.info("  Draft saved to Outlook Drafts.")
+            except Exception as e:
                 logger.error(f"  Failed to save draft: {e}")
                 log_to_file(f"ERROR | {subject} | Failed to save draft: {e}")
                 continue
 
         log_to_file(
             f"{'DRY-RUN' if dry_run else 'PROCESSED'} | "
-            f"{category} | {sender_addr} | {subject}"
+            f"{category} | {sender} | {subject}"
         )
         processed += 1
 
